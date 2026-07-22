@@ -2,6 +2,12 @@ name: Contributor Attribution Check
 
 on:
   workflow_call:
+    inputs:
+      base_sha:
+        description: "Exact base commit SHA the PR targets. For pull_request callers pass github.event.pull_request.base.sha."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -17,8 +23,32 @@ jobs:
 
       - name: Check for unmapped contributor emails
         run: |
-          # Get the merge base between this PR and main
-          MERGE_BASE=$(git merge-base origin/main HEAD)
+          # Resolve the PR base SHA from the explicit input or the pull_request
+          # event context. Never default to origin/main — that silently scans
+          # unrelated commits when the PR targets a vendor/non-main branch.
+          if [ -n "${{ inputs.base_sha }}" ]; then
+            BASE_SHA="${{ inputs.base_sha }}"
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          else
+            echo "ERROR: no base_sha input and not a pull_request event"
+            echo "Pass base_sha explicitly when calling this workflow from a"
+            echo "non-PR workflow, or ensure the caller is triggered by pull_request."
+            exit 1
+          fi
+
+          # Validate the resolved base SHA is a real commit and an ancestor of
+          # what we're about to scan. Fail closed on bogus or non-ancestor refs.
+          BASE_TYPE=$(git cat-file -t "${BASE_SHA}" 2>/dev/null || true)
+          if [ "${BASE_TYPE}" != "commit" ]; then
+            echo "ERROR: base SHA '${BASE_SHA}' is not a valid commit"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${BASE_SHA}" HEAD; then
+            echo "ERROR: base SHA '${BASE_SHA}' is not an ancestor of HEAD"
+            exit 1
+          fi
+          MERGE_BASE="${BASE_SHA}"
 
           # Find any new author emails in this PR's commits
           NEW_EMAILS=$(git log ${MERGE_BASE}..HEAD --format='%ae' --no-merges | sort -u)
