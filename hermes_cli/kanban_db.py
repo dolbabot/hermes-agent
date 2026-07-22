@@ -116,13 +116,15 @@ VALID_INITIAL_STATUSES = {"running", "blocked"}
 #   * ``capability``   — hit a hard wall (no access, missing creds, an action no
 #                        AI agent can perform). Genuinely human-only.
 #   * ``transient``    — a flaky/temporary failure that may clear on retry.
+#   * ``review-required`` — a sticky workflow handoff to a human reviewer.
 #
-# ``needs_input`` and ``capability`` are "truly blocked": they go to ``blocked``
+# ``needs_input``, ``capability`` and ``review-required`` are "truly blocked":
+# they go to ``blocked``
 # for a human, and the unblock-loop breaker (see ``block_task`` /
 # ``BLOCK_RECURRENCE_LIMIT``) escalates them to ``triage`` if a cron keeps
 # unblocking them only to have the worker re-block for the same reason.
 # ``None`` = legacy/un-typed block (treated as a generic human blocker).
-VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
+VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient", "review-required"}
 
 # After a task has been blocked, unblocked, and re-blocked this many times for
 # the same (truly-blocked) reason, the unblock-loop breaker stops trusting the
@@ -4893,7 +4895,8 @@ def block_task(
       promotes it automatically once its parents finish. No human, no cron, no
       retry storm. This is Dale's "Type 2 — dependency blocked".
 
-    * ``needs_input`` / ``capability`` / ``None`` — "truly blocked" (Dale's
+    * ``needs_input`` / ``capability`` / ``review-required`` / ``None`` —
+      "truly blocked" (Dale's
       "Type 1"). Lands in ``blocked`` for a human. BUT: each time such a task
       is re-blocked for the SAME kind after having been unblocked, the
       unblock-loop counter (``block_recurrences``) increments. When it reaches
@@ -4904,6 +4907,13 @@ def block_task(
     * ``transient`` — treated like a generic block for routing, but a worker
       can use it to signal "this might clear on its own"; it still participates
       in the loop breaker so a forever-flaky task eventually escalates.
+
+    * ``review-required`` — a sticky workflow handoff to a human reviewer.
+      Like ``needs_input`` / ``capability`` it lands in ``blocked`` for a
+      human and participates in the unblock-loop breaker; it is never
+      auto-retried, requeued, normalized to another kind, or auto-unblocked.
+      It replaces the legacy convention of prefixing ``reason`` with
+      ``"review-required: "`` on an un-typed block.
 
     Returns True on any successful transition (to ``blocked``, ``todo``, or
     ``triage``), False when the task wasn't in a blockable state.

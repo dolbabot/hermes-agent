@@ -809,6 +809,38 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
         conn.close()
 
 
+def test_block_goal_mode_rejects_review_required(monkeypatch, tmp_path):
+    """`review-required` is a sticky human handoff, not a genuine external
+    blocker a goal_mode worker cannot resolve. Allowing it would let a worker
+    escape the completion judge via a review handoff, so it stays OUT of
+    `_GOAL_MODE_BLOCK_ALLOWED_KINDS` (which remains {dependency, needs_input})."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    assert "review-required" not in kt._GOAL_MODE_BLOCK_ALLOWED_KINDS
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    out = kt._handle_block({"reason": "needs review", "kind": "review-required"})
+    d = json.loads(out)
+    assert "error" in d, "review-required must not be a goal_mode escape hatch"
+
+    conn = kb.connect()
+    try:
+        assert kb.get_task(conn, tid).status == "running"
+    finally:
+        conn.close()
+
+
+def test_block_schema_enum_includes_review_required():
+    """The model-visible kanban_block schema must advertise all four existing
+    kinds plus the first-class `review-required` kind."""
+    from tools import kanban_tools as kt
+
+    enum = kt.KANBAN_BLOCK_SCHEMA["parameters"]["properties"]["kind"]["enum"]
+    assert {"dependency", "needs_input", "capability", "transient"} <= set(enum)
+    assert "review-required" in enum
+
+
 def test_block_goal_mode_allows_dependency_kind(monkeypatch, tmp_path):
     """`dependency` and `needs_input` represent a genuine external blocker
     the worker cannot resolve itself — these remain ungated.
