@@ -1552,10 +1552,12 @@ KANBAN_BLOCK_SCHEMA = {
             },
             "kind": {
                 "type": "string",
-                "enum": ["dependency", "needs_input", "capability", "transient"],
+                "enum": ["dependency", "needs_input", "capability", "transient", "review-required"],
                 "description": (
                     "Why you're blocked. 'dependency' waits in todo and "
                     "resumes automatically; the others surface to a human. "
+                    "Use 'review-required' for a sticky handoff to a human "
+                    "reviewer (blocked, never auto-retried or requeued). "
                     "Omit only if none apply."
                 ),
             },
