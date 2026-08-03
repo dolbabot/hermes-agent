@@ -134,6 +134,207 @@ VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 BLOCK_RECURRENCE_LIMIT = 2
 VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 
+COMPLETION_CONTRACT_SCHEMA = "hermes.task-completion-contract/v1"
+_COMPLETION_CONTRACT_KEYS = frozenset(
+    {
+        "contract_schema",
+        "contract_id",
+        "contract_version",
+        "consumer_binding",
+        "metadata_schema",
+    }
+)
+_COMPLETION_CONSUMER_BINDING_KEYS = frozenset(
+    {"root_id", "task_key", "work_request_digest"}
+)
+_COMPLETION_METADATA_SCHEMA_KEYS = frozenset(
+    {"type", "properties", "required", "additionalProperties"}
+)
+_COMPLETION_PROPERTY_SCHEMA_KEYS = frozenset({"type", "const", "minimum"})
+_COMPLETION_KERNEL_METADATA_KEYS = frozenset({"worker_session_id"})
+
+
+class CompletionContractError(ValueError):
+    """Base error for task completion-contract failures."""
+
+
+class CompletionContractValidationError(CompletionContractError):
+    """Worker metadata does not satisfy the active task contract."""
+
+
+class CompletionContractIntegrityError(CompletionContractError):
+    """A persisted task contract is unsupported, corrupt, or drifted."""
+
+
+def _completion_contract_error(message: str) -> CompletionContractIntegrityError:
+    return CompletionContractIntegrityError(f"invalid completion contract: {message}")
+
+
+def _canonicalize_completion_contract(contract: Mapping[str, Any]) -> str:
+    """Validate and canonicalize the deliberately narrow v1 envelope."""
+    if not isinstance(contract, Mapping):
+        raise _completion_contract_error("expected a JSON object")
+    if set(contract) != _COMPLETION_CONTRACT_KEYS:
+        raise _completion_contract_error("envelope keys do not match v1")
+    if contract.get("contract_schema") != COMPLETION_CONTRACT_SCHEMA:
+        raise _completion_contract_error("unknown contract schema")
+    version = contract.get("contract_version")
+    if type(version) is not int or version != 1:
+        raise _completion_contract_error("unknown contract version")
+    contract_id = contract.get("contract_id")
+    if not isinstance(contract_id, str) or not contract_id.strip():
+        raise _completion_contract_error("contract_id must be a non-empty string")
+
+    binding = contract.get("consumer_binding")
+    if not isinstance(binding, Mapping):
+        raise _completion_contract_error("consumer_binding must be an object")
+    if set(binding) != _COMPLETION_CONSUMER_BINDING_KEYS:
+        raise _completion_contract_error("consumer_binding keys do not match v1")
+    for key in ("root_id", "task_key"):
+        value = binding.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise _completion_contract_error(f"consumer_binding.{key} is invalid")
+    work_digest = binding.get("work_request_digest")
+    if not isinstance(work_digest, str) or re.fullmatch(r"[0-9a-f]{64}", work_digest) is None:
+        raise _completion_contract_error(
+            "consumer_binding.work_request_digest must be lowercase SHA-256"
+        )
+
+    schema = contract.get("metadata_schema")
+    if not isinstance(schema, Mapping):
+        raise _completion_contract_error("metadata_schema must be an object")
+    if set(schema) != _COMPLETION_METADATA_SCHEMA_KEYS:
+        raise _completion_contract_error("metadata_schema keys do not match v1")
+    if schema.get("type") != "object":
+        raise _completion_contract_error("metadata_schema.type must be object")
+    if schema.get("additionalProperties") is not False:
+        raise _completion_contract_error("metadata_schema must be closed")
+    properties = schema.get("properties")
+    if not isinstance(properties, Mapping):
+        raise _completion_contract_error("metadata_schema.properties must be an object")
+    for name, property_schema in properties.items():
+        if not isinstance(name, str) or not name:
+            raise _completion_contract_error("property names must be non-empty strings")
+        if name in _COMPLETION_KERNEL_METADATA_KEYS:
+            raise _completion_contract_error(f"property {name!r} is kernel-reserved")
+        if not isinstance(property_schema, Mapping):
+            raise _completion_contract_error(f"property {name!r} must be an object")
+        keys = set(property_schema)
+        if not keys or not keys <= _COMPLETION_PROPERTY_SCHEMA_KEYS:
+            raise _completion_contract_error(f"property {name!r} uses unsupported keywords")
+        if property_schema.get("type") != "integer" or "type" not in keys:
+            raise _completion_contract_error(f"property {name!r} has unsupported type")
+        for keyword in ("const", "minimum"):
+            if keyword in property_schema and type(property_schema[keyword]) is not int:
+                raise _completion_contract_error(
+                    f"property {name!r} {keyword} must be an integer"
+                )
+        if (
+            "const" in property_schema
+            and "minimum" in property_schema
+            and property_schema["const"] < property_schema["minimum"]
+        ):
+            raise _completion_contract_error(
+                f"property {name!r} constant is below its minimum"
+            )
+    required = schema.get("required")
+    if not isinstance(required, list):
+        raise _completion_contract_error("metadata_schema.required must be an array")
+    if any(not isinstance(name, str) for name in required):
+        raise _completion_contract_error("required entries must be strings")
+    if len(set(required)) != len(required):
+        raise _completion_contract_error("required entries must be unique")
+    if not set(required) <= set(properties):
+        raise _completion_contract_error("required entries must name declared properties")
+
+    try:
+        return json.dumps(
+            contract,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise _completion_contract_error("contract is not canonical JSON") from exc
+
+
+def _completion_contract_digest(task_id: str, canonical_json: str) -> str:
+    material = f"{COMPLETION_CONTRACT_SCHEMA}\0{task_id}\0{canonical_json}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _load_task_completion_contract(
+    conn: sqlite3.Connection, task_id: str
+) -> Optional[dict[str, Any]]:
+    row = conn.execute(
+        "SELECT completion_contract_json, completion_contract_digest "
+        "FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    raw = row["completion_contract_json"]
+    stored_digest = row["completion_contract_digest"]
+    if raw is None and stored_digest is None:
+        return None
+    if not isinstance(raw, str) or not isinstance(stored_digest, str):
+        raise _completion_contract_error("contract and digest must both be present")
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise _completion_contract_error("stored contract is not valid JSON") from exc
+    canonical = _canonicalize_completion_contract(parsed)
+    if raw != canonical:
+        raise _completion_contract_error("stored contract is not canonical")
+    expected = _completion_contract_digest(task_id, canonical)
+    if not secrets.compare_digest(stored_digest, expected):
+        raise _completion_contract_error("task binding digest mismatch")
+    return parsed
+
+
+def get_task_completion_metadata_schema(
+    conn: sqlite3.Connection, task_id: str
+) -> Optional[dict[str, Any]]:
+    """Return a verified copy of a task's raw worker metadata schema."""
+    contract = _load_task_completion_contract(conn, task_id)
+    if contract is None:
+        return None
+    return json.loads(json.dumps(contract["metadata_schema"]))
+
+
+def _validate_completion_metadata(
+    metadata: Optional[dict], schema: Mapping[str, Any]
+) -> None:
+    if not isinstance(metadata, dict):
+        raise CompletionContractValidationError(
+            "completion metadata must be an object for this task"
+        )
+    properties = schema["properties"]
+    missing = [name for name in schema["required"] if name not in metadata]
+    if missing:
+        raise CompletionContractValidationError(
+            "completion metadata is missing required field(s)"
+        )
+    if set(metadata) - set(properties):
+        raise CompletionContractValidationError(
+            "completion metadata contains unknown field(s)"
+        )
+    for name, value in metadata.items():
+        property_schema = properties[name]
+        if type(value) is not int:
+            raise CompletionContractValidationError(
+                f"completion metadata field {name!r} must be an integer"
+            )
+        if "const" in property_schema and value != property_schema["const"]:
+            raise CompletionContractValidationError(
+                f"completion metadata field {name!r} does not match its constant"
+            )
+        if "minimum" in property_schema and value < property_schema["minimum"]:
+            raise CompletionContractValidationError(
+                f"completion metadata field {name!r} is below its minimum"
+            )
+
 
 def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
     """Normalize a per-task reasoning effort into a storable level.
@@ -993,6 +1194,9 @@ class Task:
     # Unblock-loop counter. See the column comment in SCHEMA_SQL and
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
+    completion_contract_json: Optional[str] = None
+    completion_contract_digest: Optional[str] = None
+    completion_contract_validated_digest: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1086,6 +1290,21 @@ class Task:
                 int(row["block_recurrences"])
                 if "block_recurrences" in keys and row["block_recurrences"] is not None
                 else 0
+            ),
+            completion_contract_json=(
+                row["completion_contract_json"]
+                if "completion_contract_json" in keys
+                else None
+            ),
+            completion_contract_digest=(
+                row["completion_contract_digest"]
+                if "completion_contract_digest" in keys
+                else None
+            ),
+            completion_contract_validated_digest=(
+                row["completion_contract_validated_digest"]
+                if "completion_contract_validated_digest" in keys
+                else None
             ),
         )
 
@@ -1274,7 +1493,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Canonical immutable task-scoped completion contract and task-bound
+    -- digest. NULL preserves legacy completion behavior.
+    completion_contract_json             TEXT,
+    completion_contract_digest           TEXT,
+    -- Written only by the same atomic transition that terminalizes a
+    -- contracted task, and required to equal the stored digest.
+    completion_contract_validated_digest TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2474,6 +2700,68 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "block_recurrences INTEGER NOT NULL DEFAULT 0",
         )
 
+    if "completion_contract_json" not in cols:
+        _add_column_if_missing(
+            conn, "tasks", "completion_contract_json", "completion_contract_json TEXT"
+        )
+    if "completion_contract_digest" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "completion_contract_digest",
+            "completion_contract_digest TEXT",
+        )
+    if "completion_contract_validated_digest" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "completion_contract_validated_digest",
+            "completion_contract_validated_digest TEXT",
+        )
+
+    # These guards remain meaningful to an older runtime after rollback: it
+    # may ignore the additive columns, but SQLite still refuses a contracted
+    # terminal mutation that lacks the validation marker.
+    conn.executescript(
+        """
+        CREATE TRIGGER IF NOT EXISTS tasks_completion_contract_immutable
+        BEFORE UPDATE OF completion_contract_json, completion_contract_digest ON tasks
+        WHEN NEW.completion_contract_json IS NOT OLD.completion_contract_json
+          OR NEW.completion_contract_digest IS NOT OLD.completion_contract_digest
+        BEGIN
+            SELECT RAISE(ABORT, 'task completion contract is immutable');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS tasks_completion_contract_marker_guard
+        BEFORE UPDATE OF completion_contract_validated_digest ON tasks
+        WHEN NOT (
+            OLD.status != 'done'
+            AND NEW.status = 'done'
+            AND NEW.completion_contract_digest IS NOT NULL
+            AND NEW.completion_contract_validated_digest = NEW.completion_contract_digest
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'completion validation marker is transition-scoped');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS tasks_completion_contract_terminal_guard
+        BEFORE UPDATE OF status ON tasks
+        WHEN OLD.status != 'done'
+          AND NEW.status = 'done'
+          AND (
+              OLD.completion_contract_json IS NOT NULL
+              OR OLD.completion_contract_digest IS NOT NULL
+          )
+          AND (
+              NEW.completion_contract_validated_digest IS NULL
+              OR NEW.completion_contract_validated_digest != OLD.completion_contract_digest
+          )
+        BEGIN
+            SELECT RAISE(ABORT, 'contracted task requires validated completion metadata');
+        END;
+        """
+    )
+
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
     # parses each statement in ``executescript`` against the live schema, so a
@@ -2906,6 +3194,7 @@ def create_task(
     board: Optional[str] = None,
     project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
+    completion_contract: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -2949,6 +3238,11 @@ def create_task(
     model_override = (model_override or "").strip() or None
     provider_override = (provider_override or "").strip() or None
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+    canonical_contract = (
+        _canonicalize_completion_contract(completion_contract)
+        if completion_contract is not None
+        else None
+    )
     if provider_override and not model_override:
         raise ValueError("provider_override requires a model_override")
     assignee = _canonical_assignee(assignee)
@@ -3123,12 +3417,36 @@ def create_task(
     # insert, at which point both rows exist but the next lookup stabilises.
     if idempotency_key:
         row = conn.execute(
-            "SELECT id FROM tasks WHERE idempotency_key = ? "
+            "SELECT * FROM tasks WHERE idempotency_key = ? "
             "AND status != 'archived' "
             "ORDER BY created_at DESC LIMIT 1",
             (idempotency_key,),
         ).fetchone()
         if row:
+            existing = Task.from_row(row)
+            if canonical_contract is not None or existing.completion_contract_json is not None:
+                existing_parents = {
+                    link["parent_id"]
+                    for link in conn.execute(
+                        "SELECT parent_id FROM task_links WHERE child_id = ?",
+                        (existing.id,),
+                    )
+                }
+                expected_digest = (
+                    _completion_contract_digest(existing.id, canonical_contract)
+                    if canonical_contract is not None
+                    else None
+                )
+                if (
+                    existing.title != title.strip()
+                    or existing.assignee != assignee
+                    or existing_parents != set(parents)
+                    or existing.completion_contract_json != canonical_contract
+                    or existing.completion_contract_digest != expected_digest
+                ):
+                    raise CompletionContractIntegrityError(
+                        "idempotent task creation conflicts with existing placement or contract"
+                    )
             return row["id"]
 
     now = int(time.time())
@@ -3156,6 +3474,11 @@ def create_task(
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
         task_id = _new_task_id()
+        contract_digest = (
+            _completion_contract_digest(task_id, canonical_contract)
+            if canonical_contract is not None
+            else None
+        )
         try:
             with write_txn(conn):
                 # Determine task status from parent status, unless the caller
@@ -3217,8 +3540,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id,
+                        completion_contract_json, completion_contract_digest
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3244,6 +3568,8 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        canonical_contract,
+                        contract_digest,
                     ),
                 )
                 for pid in parents:
@@ -3268,6 +3594,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "completion_contract_digest": contract_digest,
                     },
                 )
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
@@ -4842,6 +5169,8 @@ def complete_task(
     metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None,
     expected_run_id: Optional[int] = None,
+    worker_session_id: Optional[str] = None,
+    artifacts: Optional[Iterable[str]] = None,
 ) -> bool:
     """Transition ``running|ready -> done`` and record ``result``.
 
@@ -4854,7 +5183,10 @@ def complete_task(
     When ``summary`` is omitted we fall back to ``result`` so single-run
     callers do not have to pass both. ``metadata`` is a free-form dict
     (e.g. ``{"changed_files": [...], "tests_run": [...]}``) — workers
-    are encouraged to use it for structured handoff facts.
+    are encouraged to use it for structured handoff facts. For a contracted
+    task, raw ``metadata`` must satisfy its immutable task-scoped schema;
+    trusted session identity and explicit artifacts are appended only after
+    validation succeeds.
 
     ``created_cards`` is an optional list of task ids the completing
     worker claims to have created. Each id is verified against
@@ -4872,6 +5204,36 @@ def complete_task(
     and never blocks.
     """
     now = int(time.time())
+
+    task = get_task(conn, task_id)
+    if task is None:
+        return False
+    if task.status not in {"running", "ready", "blocked"}:
+        return False
+    completion_contract = _load_task_completion_contract(conn, task_id)
+    contract_digest = task.completion_contract_digest
+    if completion_contract is not None:
+        _validate_completion_metadata(
+            metadata, completion_contract["metadata_schema"]
+        )
+
+    # Only raw worker metadata is contract-governed. Kernel-owned session
+    # identity and the established top-level artifacts argument are appended
+    # after successful validation and before existing persistence processing.
+    if metadata is not None:
+        metadata = dict(metadata)
+    if worker_session_id:
+        metadata = metadata or {}
+        metadata["worker_session_id"] = str(worker_session_id)
+    if artifacts:
+        metadata = metadata or {}
+        explicit_artifacts = [
+            str(path).strip() for path in artifacts if str(path).strip()
+        ]
+        existing_artifacts = metadata.get("artifacts")
+        if isinstance(existing_artifacts, (list, tuple)):
+            explicit_artifacts = list(existing_artifacts) + explicit_artifacts
+        metadata["artifacts"] = list(dict.fromkeys(explicit_artifacts))
 
     # Gate: verify created_cards BEFORE the main write txn. A rejected
     # completion still needs an auditable event, so we emit it in a
@@ -4900,11 +5262,12 @@ def complete_task(
     else:
         verified_cards = []
 
-    metadata = _merge_completion_prose_artifacts(
-        conn, task_id, metadata, summary=summary, result=result,
-    )
+    if completion_contract is None:
+        metadata = _merge_completion_prose_artifacts(
+            conn, task_id, metadata, summary=summary, result=result,
+        )
     with write_txn(conn):
-        if expected_run_id is None:
+        if expected_run_id is None and completion_contract is None:
             cur = conn.execute(
                 """
                 UPDATE tasks
@@ -4921,7 +5284,25 @@ def complete_task(
                 """,
                 (result, now, task_id),
             )
-        else:
+        elif expected_run_id is None:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                   SET status       = 'done',
+                       result       = ?,
+                       completed_at = ?,
+                       claim_lock   = NULL,
+                       claim_expires= NULL,
+                       worker_pid   = NULL,
+                       block_kind   = NULL,
+                       block_recurrences = 0,
+                       completion_contract_validated_digest = ?
+                 WHERE id = ?
+                   AND status IN ('running', 'ready', 'blocked')
+                """,
+                (result, now, contract_digest, task_id),
+            )
+        elif completion_contract is None:
             cur = conn.execute(
                 """
                 UPDATE tasks
@@ -4938,6 +5319,25 @@ def complete_task(
                    AND current_run_id = ?
                 """,
                 (result, now, task_id, int(expected_run_id)),
+            )
+        else:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                   SET status       = 'done',
+                       result       = ?,
+                       completed_at = ?,
+                       claim_lock   = NULL,
+                       claim_expires= NULL,
+                       worker_pid   = NULL,
+                       block_kind   = NULL,
+                       block_recurrences = 0,
+                       completion_contract_validated_digest = ?
+                 WHERE id = ?
+                   AND status IN ('running', 'ready', 'blocked')
+                   AND current_run_id = ?
+                """,
+                (result, now, contract_digest, task_id, int(expected_run_id)),
             )
         if cur.rowcount != 1:
             return False
