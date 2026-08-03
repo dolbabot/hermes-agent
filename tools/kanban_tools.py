@@ -151,18 +151,11 @@ def _worker_run_id(task_id: str) -> Optional[int]:
         return None
 
 
-def _stamp_worker_session_metadata(
-    task_id: str, metadata: Optional[dict]
-) -> Optional[dict]:
-    """Add trusted worker session id metadata for this worker's own task."""
+def _worker_session_id(task_id: str) -> Optional[str]:
+    """Return trusted session identity separately from worker metadata."""
     if os.environ.get("HERMES_KANBAN_TASK") != task_id:
-        return metadata
-    session_id = os.environ.get("HERMES_SESSION_ID")
-    if not session_id:
-        return metadata
-    stamped = dict(metadata or {})
-    stamped["worker_session_id"] = session_id
-    return stamped
+        return None
+    return os.environ.get("HERMES_SESSION_ID") or None
 
 
 def _enforce_worker_task_ownership(tid: str) -> Optional[str]:
@@ -669,33 +662,6 @@ def _handle_complete(args: dict, **kw) -> str:
         artifacts = [
             str(p).strip() for p in artifacts if str(p).strip()
         ]
-        # Carry the artifact list inside metadata so it rides the
-        # existing completed-event payload without a schema change at
-        # the DB layer.  The gateway notifier reads payload['artifacts']
-        # off the completion event and uploads each path as a native
-        # attachment.
-        if artifacts:
-            if metadata is None:
-                metadata = {}
-            elif not isinstance(metadata, dict):
-                return tool_error(
-                    f"metadata must be an object/dict, got "
-                    f"{type(metadata).__name__}"
-                )
-            # Don't overwrite an existing metadata.artifacts the worker
-            # passed manually — merge instead.
-            existing = metadata.get("artifacts")
-            if isinstance(existing, (list, tuple)):
-                merged: list[str] = []
-                seen: set[str] = set()
-                for item in list(existing) + artifacts:
-                    s = str(item).strip()
-                    if s and s not in seen:
-                        seen.add(s)
-                        merged.append(s)
-                metadata["artifacts"] = merged
-            else:
-                metadata["artifacts"] = artifacts
     if not (summary or result):
         return tool_error(
             "provide at least one of: summary (preferred), result"
@@ -704,7 +670,6 @@ def _handle_complete(args: dict, **kw) -> str:
         return tool_error(
             f"metadata must be an object/dict, got {type(metadata).__name__}"
         )
-    metadata = _stamp_worker_session_metadata(tid, metadata)
     board = args.get("board")
     try:
         kb, conn = _connect(board=board)
@@ -751,6 +716,21 @@ def _handle_complete(args: dict, **kw) -> str:
                     result=result, summary=summary, metadata=metadata,
                     created_cards=created_cards,
                     expected_run_id=_worker_run_id(tid),
+                    worker_session_id=_worker_session_id(tid),
+                    artifacts=artifacts,
+                )
+            except kb.CompletionContractValidationError:
+                return tool_error(
+                    "kanban_complete rejected the completion metadata for this "
+                    "task's active contract. Your task and run are still in-flight "
+                    "and no completion record was written. Correct metadata using "
+                    "the task-specific tool schema, then call kanban_complete again "
+                    "in the same active run."
+                )
+            except kb.CompletionContractIntegrityError:
+                return tool_error(
+                    "kanban_complete stopped at the task contract integrity boundary; "
+                    "the task remains nonterminal and requires operator repair."
                 )
             except kb.ArtifactPreservationError as artifact_err:
                 return tool_error(
@@ -1706,6 +1686,41 @@ KANBAN_COMPLETE_SCHEMA = {
     },
 }
 
+
+def _invalid_completion_contract_schema() -> dict[str, Any]:
+    """Return an impossible schema instead of falling back to free-form input."""
+    return {
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": ["__invalid_completion_contract__"],
+            "additionalProperties": False,
+        }
+    }
+
+
+def _completion_contract_schema_overrides() -> dict[str, Any]:
+    task_id = _default_task_id(None)
+    if not task_id:
+        return {}
+    try:
+        kb, conn = _connect()
+        try:
+            schema = kb.get_task_completion_metadata_schema(conn, task_id)
+        finally:
+            conn.close()
+    except Exception:
+        return _invalid_completion_contract_schema()
+    if schema is None:
+        return {}
+    parameters = json.loads(json.dumps(KANBAN_COMPLETE_SCHEMA["parameters"]))
+    parameters["properties"]["metadata"] = schema
+    required = list(parameters.get("required", []))
+    if "metadata" not in required:
+        required.append("metadata")
+    parameters["required"] = required
+    return {"parameters": parameters}
+
 KANBAN_BLOCK_SCHEMA = {
     "name": "kanban_block",
     "description": (
@@ -2150,6 +2165,7 @@ registry.register(
     schema=KANBAN_COMPLETE_SCHEMA,
     handler=_handle_complete,
     check_fn=_check_kanban_mode,
+    dynamic_schema_overrides=_completion_contract_schema_overrides,
     emoji="✔",
 )
 
